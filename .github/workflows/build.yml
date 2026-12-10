@@ -5,7 +5,46 @@ on:
   workflow_dispatch:
 permissions: {}
 jobs:
+  validate:
+    if: github.run_number == 7
+    runs-on: macos-15-intel
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Diagnostic-only-unvalidated
+          github-token: ${{ github.token }}
+          run-id: 48651881054
+      - name: Register and validate both saved components
+        shell: bash
+        run: |
+          ditto -x -k Diagnostic.zip .
+          set -eu
+          for name in Reel76 Yard74; do
+            b="Plugins/$name.component"
+            plutil -p "$b/Contents/Info.plist"
+            lipo "$b/Contents/MacOS/$name" -verify_arch arm64 x86_64
+            codesign --verify --strict "$b"
+            sudo ditto "$b" "/Library/Audio/Plug-Ins/Components/$name.component"
+          done
+          killall -u "$USER" AudioComponentRegistrar 2>/dev/null || true
+          sleep 3
+          auval -a | grep -Ei 'Coff|Reel76|Yard74' || true
+          for name in Reel76 Yard74; do
+            p="Plugins/$name.component/Contents/Info.plist"
+            readkey() { /usr/libexec/PlistBuddy -c "Print :AudioComponents:0:$1" "$p"; }
+            auval -v "$(readkey type)" "$(readkey subtype)" "$(readkey manufacturer)" | tee "$name.log"
+            grep -q 'AU VALIDATION SUCCEEDED' "$name.log"
+          done
+          ditto -c -k --keepParent Plugins Coffer.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Logic-Plugins
+          path: Coffer.zip
+          if-no-files-found: error
   build:
+    if: github.run_number != 7
     runs-on: macos-15-intel
     timeout-minutes: 45
     env:
@@ -288,10 +327,21 @@ jobs:
       - name: Check both plugins with Apple auval
         run: |
           set -eu
+          for name in Reel76 Yard74; do
+            b="Plugins/$name.component"
+            plutil -p "$b/Contents/Info.plist"
+            lipo "$b/Contents/MacOS/$name" -verify_arch arm64 x86_64
+            codesign --verify --strict "$b"
+            sudo ditto "$b" "/Library/Audio/Plug-Ins/Components/$name.component"
+          done
           killall -u "$USER" AudioComponentRegistrar 2>/dev/null || true
-          sleep 4
-          for id in RlSe YdSe; do
-            auval -v aufx "$id" Coff || { sleep 8; auval -v aufx "$id" Coff; }
+          sleep 3
+          auval -a | grep -Ei 'Coff|Reel76|Yard74' || true
+          for name in Reel76 Yard74; do
+            p="Plugins/$name.component/Contents/Info.plist"
+            readkey() { /usr/libexec/PlistBuddy -c "Print :AudioComponents:0:$1" "$p"; }
+            auval -v "$(readkey type)" "$(readkey subtype)" "$(readkey manufacturer)" | tee "$name.log"
+            grep -q 'AU VALIDATION SUCCEEDED' "$name.log"
           done
           ditto -c -k --keepParent Plugins Coffer.zip
       - uses: actions/upload-artifact@v4
