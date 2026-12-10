@@ -1,0 +1,300 @@
+name: Build Coffer plugins
+on:
+  push:
+    paths: ['.github/workflows/*.yml', '.github/workflows/*.yaml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+    steps:
+      - name: Prepare both plugins
+        run: |
+          set -eu
+          mkdir Reel76
+          cat > Reel76/Plugin.cpp <<'SOURCE'
+          #include <juce_audio_processors/juce_audio_processors.h>
+          #include "Engine.h"
+          using namespace juce;
+          class Tape final: public AudioProcessor {
+           Reel dsp;
+           AudioParameterFloat* knobs[8];
+           void read(float* t){for(int i=0;i<8;i++)t[i]=knobs[i]->get();}
+          public:
+           Tape():AudioProcessor(BusesProperties().withInput("Input",AudioChannelSet::stereo(),true).withOutput("Output",AudioChannelSet::stereo(),true)){
+           const char* names[]={"Tape","Glue","Bass trim","Record EQ","Drift","Crosstalk","Mix","Output"};
+           for(int i=0;i<8;i++){
+           knobs[i]=new AudioParameterFloat(ParameterID{String("reel")+String(i),1},names[i],NormalisableRange<float>(i==7?-12.f:0.f,i==7?12.f:100.f,.1f),Reel::defaults[i],AudioParameterFloatAttributes().withLabel(i==7?"dB":"%"));
+           addParameter(knobs[i]);}
+           }
+           bool isBusesLayoutSupported(const BusesLayout& b)const override{return b.getMainInputChannelSet()==AudioChannelSet::stereo()&&b.getMainOutputChannelSet()==AudioChannelSet::stereo();}
+           void prepareToPlay(double f,int)override{float t[8];read(t);dsp.init(f,t);setLatencySamples(dsp.D);}
+           void releaseResources()override{}
+           void processBlock(AudioBuffer<float>& b,MidiBuffer&)override{
+           ScopedNoDenormals guard;float t[8];read(t);
+           auto l=b.getWritePointer(0),r=b.getWritePointer(1);
+           for(int i=0;i<b.getNumSamples();i++)dsp.tick(l[i],r[i],t);
+           }
+           const String getName()const override{return "Reel76";}
+           bool acceptsMidi()const override{return false;}
+           bool producesMidi()const override{return false;}
+           double getTailLengthSeconds()const override{return .15;}
+           bool hasEditor()const override{return true;}
+           AudioProcessorEditor* createEditor()override{return new GenericAudioProcessorEditor(*this);}
+           int getNumPrograms()override{return 1;}
+           int getCurrentProgram()override{return 0;}
+           void setCurrentProgram(int)override{}
+           const String getProgramName(int)override{return {};}
+           void changeProgramName(int,const String&)override{}
+           void getStateInformation(MemoryBlock& m)override{MemoryOutputStream o(m,false);for(auto q:knobs)o.writeFloat(q->getValue());}
+           void setStateInformation(const void* data,int n)override{if(n!=32)return;MemoryInputStream in(data,n,false);for(auto q:knobs){float v=in.readFloat();if(v>=0&&v<=1)q->setValueNotifyingHost(v);}}
+          };
+          AudioProcessor* JUCE_CALLTYPE createPlugin(){return new Tape;}
+
+          SOURCE
+          cat > Reel76/Engine.h <<'SOURCE'
+          #pragma once
+          #include <cmath>
+          #include <algorithm>
+          #include <vector>
+          struct Reel {
+           static constexpr float defaults[]={40,40,50,50,12,20,100,0};
+           double p[8],f,k[6],a,r,s,env,phase;
+           struct Channel {
+           double z[6]={};
+           double lp(int i,double x,double b){return z[i]+=b*(x-z[i]);}
+           };
+           Channel c[2];
+           struct Frame{double wet[2],dry[2];};
+           std::vector<Frame> line;
+           int pos,D;
+           void init(double rate,const float* t){
+           f=rate; D=int(std::round(.002*f));line.assign(2*D+16,Frame{});
+           pos=0;env=phase=0;for(auto& h:c)h=Channel{};
+           double hz[]={48,145,650,2350,7700,180};
+           for(int i=0;i<6;i++)k[i]=-std::expm1(-6.283185307*hz[i]/f);
+           a=-std::expm1(-1/(.022*f));r=-std::expm1(-1/(.19*f));s=-std::expm1(-1/(.015*f));
+           std::copy(t,t+8,p);
+           }
+           Frame& past(int n){return line[(pos+int(line.size())-n)%int(line.size())];}
+           void tick(float& L,float& R,const float* t){
+           for(int i=0;i<8;i++)p[i]+=s*(t[i]-p[i]);
+           double x[]={L,R},power=0;
+           auto& now=line[pos];
+           for(int j=0;j<2;j++){
+           auto& h=c[j];now.dry[j]=x[j];
+           double sub=h.lp(0,x[j],k[0]),bass=h.lp(1,x[j],k[1]);
+           double body=bass-sub,mid=h.lp(3,x[j],k[3])-h.lp(2,x[j],k[2]);
+           double air=x[j]-h.lp(4,x[j],k[4]);
+           x[j]+=p[2]*.01*(-.46*sub+.17*body)+p[3]*.01*(.19*mid-.39*air);
+           double detect=x[j]-.52*bass;power+=.5*detect*detect;
+           }
+           env+=(power-env)*(power>env?a:r);
+           double gain=std::pow(1+env*100,-.16*p[1]*.01);
+           double drive=p[0]*.018,bleed[2];
+           for(int j=0;j<2;j++){
+           double v=x[j]*gain,u=drive*v;
+           x[j]=v/std::sqrt(1+u*u);
+           bleed[j]=.01*p[5]*(.034*x[j]+.055*c[j].lp(5,x[j],k[5]));
+           }
+           double cross=bleed[1]-bleed[0];
+           now.wet[0]=x[0]+cross;now.wet[1]=x[1]-cross;
+           double w=6.283185307*phase;
+           double d=D+f*.00065*p[4]*.01*(std::sin(.57*w)+.34*std::sin(.91*w)+.045*std::sin(5.21*w));
+           phase+=1/f;if(phase>=100)phase-=100;
+           int n=int(d);double b=d-n,out[2],trim=std::pow(10.,p[7]/20);
+           for(int j=0;j<2;j++){
+           double A=past(n-1).wet[j],B=past(n).wet[j],C=past(n+1).wet[j],E=past(n+2).wet[j];
+           double y=B+.5*b*(C-A+b*(2*A-5*B+4*C-E+b*(3*(B-C)+E-A)));
+           double dry=past(D).dry[j];out[j]=trim*(dry+.01*p[6]*(y-dry));
+           }
+           L=float(out[0]);R=float(out[1]);pos=(pos+1)%int(line.size());
+           }
+          };
+
+          SOURCE
+          cat > Reel76/CMakeLists.txt <<'SOURCE'
+          cmake_minimum_required(VERSION 3.22)
+          project(Reel76 VERSION 1.0.0 LANGUAGES C CXX)
+          include(FetchContent)
+          FetchContent_Declare(JUCE GIT_REPOSITORY https://github.com/juce-framework/JUCE.git GIT_TAG 8.0.6 GIT_SHALLOW TRUE)
+          FetchContent_MakeAvailable(JUCE)
+          juce_add_plugin(Reel76 COMPANY_NAME Coffer BUNDLE_ID audio.coffer.reel76
+           PLUGIN_MANUFACTURER_CODE Coff PLUGIN_CODE RlSe AU_MAIN_TYPE kAudioUnitType_Effect FORMATS AU PRODUCT_NAME Reel76)
+          target_sources(Reel76 PRIVATE Plugin.cpp)
+          target_compile_features(Reel76 PRIVATE cxx_std_17)
+          target_compile_definitions(Reel76 PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+          target_link_libraries(Reel76 PRIVATE juce::juce_audio_utils)
+
+          SOURCE
+          cat > Reel76/test.cpp <<'SOURCE'
+          #include "Engine.h"
+          #include <cassert>
+          int main(){for(int f:{44100,48000,96000,192000}){
+           Reel d;float t[8];std::copy(Reel::defaults,Reel::defaults+8,t);
+           d.init(f,t);
+           for(int i=0;i<f;i++){float l=sin(i*.13),r=l;d.tick(l,r,t);assert(l==r&&std::isfinite(l));}
+           t[6]=0;d.init(f,t);for(int i=0;i<f;i++){float l=i==0,r=0;d.tick(l,r,t);assert(l==(i==d.D)&&r==0);}
+          }}
+
+          SOURCE
+          mkdir Yard74
+          cat > Yard74/Plugin.cpp <<'SOURCE'
+          #include <juce_audio_processors/juce_audio_processors.h>
+          #include "Engine.h"
+          using namespace juce;
+          class Tape final: public AudioProcessor {
+           Reel dsp;
+           AudioParameterFloat* knobs[9];
+           void read(float* t){for(int i=0;i<9;i++)t[i]=knobs[i]->get();}
+          public:
+           Tape():AudioProcessor(BusesProperties().withInput("Input",AudioChannelSet::stereo(),true).withOutput("Output",AudioChannelSet::stereo(),true)){
+           const char* names[]={"Preamp","Bass","Bark","Treble","Dub filter","Bus drive","Crosstalk","Mix","Output"};
+           for(int i=0;i<9;i++){
+           bool db=(i>=1&&i<=3)||i==8;
+           knobs[i]=new AudioParameterFloat(ParameterID{String("yard")+String(i),1},names[i],NormalisableRange<float>(db?-12.f:0.f,db?12.f:100.f,.1f),Reel::defaults[i],AudioParameterFloatAttributes().withLabel(db?"dB":"%"));
+           addParameter(knobs[i]);}
+           }
+           bool isBusesLayoutSupported(const BusesLayout& b)const override{return b.getMainInputChannelSet()==b.getMainOutputChannelSet()&&(b.getMainOutputChannelSet()==AudioChannelSet::stereo()||b.getMainOutputChannelSet()==AudioChannelSet::mono());}
+           void prepareToPlay(double f,int)override{float t[9];read(t);dsp.init(f,t);setLatencySamples(dsp.D);}
+           void releaseResources()override{}
+           void processBlock(AudioBuffer<float>& b,MidiBuffer&)override{
+           ScopedNoDenormals guard;float t[9];read(t);
+           auto l=b.getWritePointer(0);if(b.getNumChannels()==1){for(int i=0;i<b.getNumSamples();++i){float r=l[i];dsp.tick(l[i],r,t);}return;}auto r=b.getWritePointer(1);
+           for(int i=0;i<b.getNumSamples();i++)dsp.tick(l[i],r[i],t);
+           }
+           const String getName()const override{return "Yard74";}
+           bool acceptsMidi()const override{return false;}
+           bool producesMidi()const override{return false;}
+           double getTailLengthSeconds()const override{return .15;}
+           bool hasEditor()const override{return true;}
+           AudioProcessorEditor* createEditor()override{return new GenericAudioProcessorEditor(*this);}
+           int getNumPrograms()override{return 1;}
+           int getCurrentProgram()override{return 0;}
+           void setCurrentProgram(int)override{}
+           const String getProgramName(int)override{return {};}
+           void changeProgramName(int,const String&)override{}
+           void getStateInformation(MemoryBlock& m)override{MemoryOutputStream o(m,false);for(auto q:knobs)o.writeFloat(q->getValue());}
+           void setStateInformation(const void* data,int n)override{if(n!=36)return;MemoryInputStream in(data,n,false);for(auto q:knobs){float v=in.readFloat();if(v>=0&&v<=1)q->setValueNotifyingHost(v);}}
+          };
+          AudioProcessor* JUCE_CALLTYPE createPlugin(){return new Tape;}
+
+          SOURCE
+          cat > Yard74/Engine.h <<'SOURCE'
+          #pragma once
+          #include <algorithm>
+          #include <cmath>
+          struct Reel {
+           static constexpr float defaults[]={28,0,1,-.7f,0,24,18,100,0};
+           static constexpr int D=0;
+           double p[9],k[8],f,env;
+           struct Strip{
+           double z[8]={},ic1=0,ic2=0;
+           double lp(int i,double x,double a){return z[i]+=a*(x-z[i]);}
+           // Trapezoidal state variable high pass with a small shoulder.
+           double hp(double x,double g){
+           double v=(ic1+g*(x-ic2))/(1+g*(g+.91));
+           double low=ic2+g*v;
+           ic1=2*v-ic1;ic2=2*low-ic2;
+           return x-.91*v-low;
+           }
+           } c[2];
+           void init(double rate,const float* t){
+           f=rate;env=0;for(auto& h:c)h=Strip{};
+           double hz[]={9,105,570,2250,5100,11800,8,320};
+           for(int i=0;i<8;i++)k[i]=-std::expm1(-6.283185307*hz[i]/f);
+           std::copy(t,t+9,p);
+           }
+           static double db(double x){return std::exp(.11512925465*x);}
+           void tick(float& L,float& R,const float* t){
+           for(int i=0;i<9;i++)p[i]+=(t[i]-p[i])*k[6];
+           double dry[]={L,R},x[2],leak[2];
+           double drive=.00092*p[0]*p[0],bus=.00086*p[5]*p[5];
+           double g=std::tan(3.14159265*19*std::exp(.057*p[4])/f);
+           double lo=db(p[1])-1,mid=db(p[2]*1.5)-1,hi=db(p[3])-1;
+           for(int j=0;j<2;j++){
+           auto& h=c[j];double v=dry[j]-h.lp(0,dry[j],k[0]);
+           // Unequal positive and negative headroom. Unity small signal gain.
+           double u=v*drive;
+           v=v/std::sqrt(1+u*u+.43*u);
+           v-=h.lp(6,v,k[6]);
+           double bass=h.lp(1,v,k[1]),m=h.lp(3,v,k[3])-h.lp(2,v,k[2]);
+           double top=v-h.lp(4,v,k[4]);
+           v=h.hp(v+lo*bass+mid*m+hi*top,g);
+           x[j]=.32*v+.68*h.lp(5,v,k[5]);
+           leak[j]=p[6]*.001*(.35*x[j]+.65*h.lp(7,x[j],k[7]));
+           }
+           double delta=leak[1]-leak[0];x[0]+=delta;x[1]-=delta;
+           double level=.5*(std::abs(x[0])+std::abs(x[1]));
+           env+=(level-env)*(level>env?12.:1.)/(.14*f);
+           for(int j=0;j<2;j++){
+           double v=x[j]/(1+.36*bus*env),u=bus*v;
+           double wet=v/std::sqrt(1+u*u);
+           x[j]=db(p[8])*(dry[j]+.01*p[7]*(wet-dry[j]));
+           }
+           L=float(x[0]);R=float(x[1]);
+           }
+          };
+
+          SOURCE
+          cat > Yard74/CMakeLists.txt <<'SOURCE'
+          cmake_minimum_required(VERSION 3.22)
+          project(Yard74 VERSION 1.0.0 LANGUAGES C CXX)
+          include(FetchContent)
+          FetchContent_Declare(JUCE GIT_REPOSITORY https://github.com/juce-framework/JUCE.git GIT_TAG 8.0.6 GIT_SHALLOW TRUE)
+          FetchContent_MakeAvailable(JUCE)
+          juce_add_plugin(Yard74 COMPANY_NAME Coffer BUNDLE_ID audio.coffer.yard74
+           PLUGIN_MANUFACTURER_CODE Coff PLUGIN_CODE YdSe AU_MAIN_TYPE kAudioUnitType_Effect FORMATS AU PRODUCT_NAME Yard74)
+          target_sources(Yard74 PRIVATE Plugin.cpp)
+          target_compile_features(Yard74 PRIVATE cxx_std_17)
+          target_compile_definitions(Yard74 PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+          target_link_libraries(Yard74 PRIVATE juce::juce_audio_utils)
+
+          SOURCE
+          cat > Yard74/test.cpp <<'SOURCE'
+          #include "Engine.h"
+          #include <cassert>
+          #include <cstdio>
+          int main(){for(int f:{44100,48000,96000,192000}){
+           Reel d;float t[9];std::copy(Reel::defaults,Reel::defaults+9,t);
+           d.init(f,t);
+           for(int i=0;i<f;i++){t[4]=100.*i/f;float l=sin(i*.13),r=l;d.tick(l,r,t);assert(l==r&&std::isfinite(l));}
+           t[7]=0;d.init(f,t);for(int i=0;i<f;i++){float l=i==0,r=0;d.tick(l,r,t);assert(l==(i==0)&&r==0);}
+           if(f==48000)for(int hz:{40,100,1000,10000}){d.init(f,Reel::defaults);double e=0;for(int i=0;i<f;i++){float l=.1*sin(6.283185307*hz*i/f),r=l;d.tick(l,r,Reel::defaults);if(i>=f/2)e+=l*l;}printf("%d %.2f dB\n",hz,10*log10(e*400/f));}
+          }}
+
+          SOURCE
+      - name: Build universal Audio Units
+        run: |
+          set -eu
+          git clone --depth 1 --branch 8.0.6 https://github.com/juce-framework/JUCE.git "$RUNNER_TEMP/JUCE"
+          dest="$HOME/Library/Audio/Plug-Ins/Components"
+          mkdir -p "$dest" Plugins
+          for name in Reel76 Yard74; do
+            clang++ -std=c++17 "$name/test.cpp" -o testDSP
+            ./testDSP
+            cmake -S "$name" -B "$name/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DFETCHCONTENT_SOURCE_DIR_JUCE="$RUNNER_TEMP/JUCE"
+            cmake --build "$name/build" --target "${name}_AU" --parallel 3
+            bundle="Plugins/$name.component"
+            ditto "$name/build/${name}_artefacts/Release/AU/$name.component" "$bundle"
+            lipo -verify_arch arm64 x86_64 "$bundle/Contents/MacOS/$name"
+            codesign --force --sign - "$bundle"
+            codesign --verify --strict "$bundle"
+            ditto "$bundle" "$dest/$name.component"
+          done
+      - name: Check both plugins with Apple auval
+        run: |
+          set -eu
+          killall -u "$USER" AudioComponentRegistrar 2>/dev/null || true
+          sleep 4
+          auval -v aufx RlSe Coff
+          auval -v aufx YdSe Coff
+          ditto -c -k --keepParent Plugins Coffer.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Logic-Plugins
+          path: Coffer.zip
+          if-no-files-found: error
