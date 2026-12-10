@@ -49,7 +49,7 @@ jobs:
            void setCurrentProgram(int)override{}
            const String getProgramName(int)override{return {};}
            void changeProgramName(int,const String&)override{}
-           void getStateInformation(MemoryBlock& m)override{MemoryOutputStream o(m,false);for(auto q:knobs)o.writeFloat(q->getValue());}
+           void getStateInformation(MemoryBlock& m)override{MemoryOutputStream o(m,false);for(auto q:knobs)o.writeFloat(q->convertTo0to1(q->get()));}
            void setStateInformation(const void* data,int n)override{if(n!=32)return;MemoryInputStream in(data,n,false);for(auto q:knobs){float v=in.readFloat();if(v>=0&&v<=1)q->setValueNotifyingHost(v);}}
           };
           AudioProcessor* JUCE_CALLTYPE createPlugin(){return new Tape;}
@@ -177,7 +177,7 @@ jobs:
            void setCurrentProgram(int)override{}
            const String getProgramName(int)override{return {};}
            void changeProgramName(int,const String&)override{}
-           void getStateInformation(MemoryBlock& m)override{MemoryOutputStream o(m,false);for(auto q:knobs)o.writeFloat(q->getValue());}
+           void getStateInformation(MemoryBlock& m)override{MemoryOutputStream o(m,false);for(auto q:knobs)o.writeFloat(q->convertTo0to1(q->get()));}
            void setStateInformation(const void* data,int n)override{if(n!=36)return;MemoryInputStream in(data,n,false);for(auto q:knobs){float v=in.readFloat();if(v>=0&&v<=1)q->setValueNotifyingHost(v);}}
           };
           AudioProcessor* JUCE_CALLTYPE createPlugin(){return new Tape;}
