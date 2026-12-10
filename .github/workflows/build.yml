@@ -280,7 +280,7 @@ jobs:
             cmake --build "$name/build" --target "${name}_AU" --parallel 3
             bundle="Plugins/$name.component"
             ditto "$name/build/${name}_artefacts/Release/AU/$name.component" "$bundle"
-            lipo -verify_arch arm64 x86_64 "$bundle/Contents/MacOS/$name"
+            lipo "$bundle/Contents/MacOS/$name" -verify_arch arm64 x86_64
             codesign --force --sign - "$bundle"
             codesign --verify --strict "$bundle"
             ditto "$bundle" "$dest/$name.component"
@@ -290,11 +290,22 @@ jobs:
           set -eu
           killall -u "$USER" AudioComponentRegistrar 2>/dev/null || true
           sleep 4
-          auval -v aufx RlSe Coff
-          auval -v aufx YdSe Coff
+          for id in RlSe YdSe; do
+            auval -v aufx "$id" Coff || { sleep 8; auval -v aufx "$id" Coff; }
+          done
           ditto -c -k --keepParent Plugins Coffer.zip
       - uses: actions/upload-artifact@v4
         with:
           name: Logic-Plugins
           path: Coffer.zip
           if-no-files-found: error
+      - name: Preserve completed components for diagnosis if a later check fails
+        if: failure()
+        run: |
+          if test -d Plugins; then ditto -c -k --keepParent Plugins Diagnostic.zip; fi
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: Diagnostic-only-unvalidated
+          path: Diagnostic.zip
+          if-no-files-found: ignore
