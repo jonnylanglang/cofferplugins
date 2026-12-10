@@ -6,7 +6,7 @@ on:
 permissions: {}
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     env:
       CMAKE_POLICY_VERSION_MINIMUM: '3.5'
